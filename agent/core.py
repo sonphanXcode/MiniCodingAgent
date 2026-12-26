@@ -9,8 +9,6 @@ from openai import AsyncOpenAI
 from mcp import Client, StdioServerParameters
 
 
-client = AsyncOpenAI()
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MCP_SERVER_PATH = PROJECT_ROOT / "mcp_server" / "server.py"
 
@@ -26,21 +24,22 @@ Explain your findings based on actual tool results.
 """
 
 
-def convert_mcp_tools_to_openai(mcp_tools):
-    """Convert MCP tool definitions into OpenAI function tools."""
+def convert_mcp_tools_to_groq(mcp_tools):
+    """Convert MCP tool definitions into Groq function tools."""
 
-    openai_tools = []
+    groq_tools = []
 
     for tool in mcp_tools:
-        openai_tools.append({
+        groq_tools.append({
             "type": "function",
-            "name": tool.name,
-            "description": tool.description or "",
-            "parameters": tool.input_schema,
-            "strict": False,
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.input_schema,
+            },
         })
 
-    return openai_tools
+    return groq_tools
 
 
 def get_tool_output(result):
@@ -66,6 +65,22 @@ def get_tool_output(result):
 
 
 async def run_agent(user_message: str):
+    groq_api_key = os.environ.get("GROQ_API_KEY")
+    groq_model = os.environ.get(
+        "GROQ_MODEL",
+        "qwen/qwen3.8-27b",
+    )
+
+    if not groq_api_key:
+        raise RuntimeError(
+            "GROQ_API_KEY is not set. "
+            "Create a Groq API key and export GROQ_API_KEY."
+        )
+
+    client = AsyncOpenAI(
+        api_key=groq_api_key,
+        base_url="https://api.groq.com/openai/v1",
+    )
 
     server_params = StdioServerParameters(
         command=sys.executable,
@@ -79,12 +94,12 @@ async def run_agent(user_message: str):
         # Discover tools from MCP Server.
         mcp_result = await mcp_client.list_tools()
 
-        # Convert MCP tools into OpenAI function tools.
-        openai_tools = convert_mcp_tools_to_openai(
+        # Convert MCP tools into Groq function tools.
+        groq_tools = convert_mcp_tools_to_groq(
             mcp_result.tools
         )
 
-        input_items = [
+        messages = [
             {
                 "role": "user",
                 "content": user_message,
@@ -92,42 +107,53 @@ async def run_agent(user_message: str):
         ]
 
         for _ in range(10):
-
-            response = await client.responses.create(
-                model=os.environ["OPENAI_MODEL"],
-                instructions=SYSTEM_PROMPT,
-                tools=openai_tools,
-                input=input_items,
+            response = await client.chat.completions.create(
+                model=groq_model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    *messages,
+                ],
+                tools=groq_tools,
             )
 
-            # Preserve the model's output in the conversation.
-            input_items.extend(response.output)
-
-            tool_calls = [
-                item for item in response.output
-                if item.type == "function_call"
-            ]
+            message = response.choices[0].message
+            tool_calls = message.tool_calls or []
 
             # No more tool calls: return the final answer.
             if not tool_calls:
-                return response.output_text
+                return message.content or ""
+
+            messages.append({
+                "role": "assistant",
+                "content": message.content,
+                "tool_calls": [
+                    {
+                        "id": tool_call.id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_call.function.name,
+                            "arguments": tool_call.function.arguments,
+                        },
+                    }
+                    for tool_call in tool_calls
+                ],
+            })
 
             # Execute each requested MCP tool.
             for tool_call in tool_calls:
-
-                arguments = json.loads(tool_call.arguments)
+                arguments = json.loads(tool_call.function.arguments)
 
                 result = await mcp_client.call_tool(
-                    tool_call.name,
+                    tool_call.function.name,
                     arguments,
                 )
 
                 tool_output = get_tool_output(result)
 
-                input_items.append({
-                    "type": "function_call_output",
-                    "call_id": tool_call.call_id,
-                    "output": tool_output,
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": tool_output,
                 })
 
         return "Agent stopped: maximum iteration limit reached."
