@@ -1,6 +1,6 @@
 from mcp.server import MCPServer
 
-from tools import (
+from mcp_servers.coding_server.tools import (
     search_file,
     read_file,
     search_code,

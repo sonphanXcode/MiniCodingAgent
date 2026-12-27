@@ -1,23 +1,32 @@
 import asyncio
 
-from agent.core import run_agent
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from agents.orchestrator import Orchestrator
 
 
 async def main():
 
-    question = """
-    Find CCTGIntroPageController.swift.
+    orchestrator = Orchestrator()
 
-    Read the file and explain:
-    1. Where the UI is initialized.
-    2. Where the constraints are configured.
-    3. How the main views are arranged.
-    """
+    result = await orchestrator.run(
+        """
+        Analyze Jira issue AE40116.
 
-    answer = await run_agent(question)
+        1. Find the Jira issue details.
+        2. Search GitLab for related merge requests
+           in project saha-ios.
+        3. Inspect the Swift source code related
+           to AE40116.
+        4. Identify the possible root cause.
+        5. Summarize findings from all agents.
+        """
+    )
 
-    print("\nAI RESPONSE:\n")
-    print(answer)
+    print("\n========== FINAL RESULT ==========")
+    print(result)
 
 
 if __name__ == "__main__":
