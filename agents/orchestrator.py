@@ -7,6 +7,10 @@ from agents.jira_agent import JiraAgent
 from agents.gitlab_agent import GitLabAgent
 from agents.coding_agent import CodingAgent
 
+from agents.agent_result import parse_agent_result
+from agents.shared_state import SharedState
+
+
 
 ORCHESTRATOR_TOOLS = [
     {
@@ -93,38 +97,35 @@ class Orchestrator:
         self.instructions = """
 You are a Multi-Agent Orchestrator.
 
-You can delegate tasks to three specialized agents:
+Workflow:
 
-1. JiraAgent:
-   Searches and analyzes Jira issues.
+Phase 1:
+- Delegate Jira investigation.
+- Delegate GitLab investigation.
+- These two agents can run in parallel.
 
-2. GitLabAgent:
-   Searches and analyzes GitLab merge requests.
+Phase 2:
+- Wait for JiraAgent and GitLabAgent results.
+- Delegate CodingAgent after both results are available.
+- Include their findings in the CodingAgent task.
 
-3. CodingAgent:
-   Searches and analyzes Swift source code.
+Phase 3:
+- Review all agent results.
+- Separate verified facts from hypotheses.
+- Do not claim a root cause without source-code evidence.
+- If evidence is missing, explicitly report it.
 
-Rules:
+Final report must include:
+1. Jira findings
+2. GitLab findings
+3. Source code findings
+4. Evidence supporting each finding
+5. Possible root cause
+6. Confidence level
+7. Missing information
+8. Recommended next steps
 
-1. Understand the user's request first.
-
-2. If the request involves Jira and GitLab,
-   delegate those tasks first.
-
-3. JiraAgent and GitLabAgent are independent.
-   You may call them in parallel.
-
-4. After receiving their results,
-   delegate source code analysis to CodingAgent
-   when relevant.
-
-5. Do not execute the same unnecessary task twice.
-
-6. Never invent results.
-
-7. Final response must combine findings
-   from the agents and clearly identify
-   any missing information.
+Never fabricate tool results.
 """
 
     # ----------------------------------
@@ -136,32 +137,104 @@ Rules:
         function_name: str,
         arguments: dict,
     ) -> str:
-
-        # CodingAgent depends on Jira/GitLab findings
-        if function_name == "delegate_to_coding":
-
-            required = {"delegate_to_jira", "delegate_to_gitlab"}
-
-            if not required.issubset(self.completed_agents):
-                return (
-                    "DEPENDENCY_NOT_READY: "
-                    "JiraAgent and GitLabAgent must finish first."
-                )
-
         agent = self.agents[function_name]
+        agent_name = function_name.replace("delegate_to_", "")
 
         try:
-            result = await agent.run(arguments["task"])
+            print(f"\n========== {agent_name.upper()} ==========")
+            print(f"Task: {arguments['task']}")
+            # 1. Chặn CodingAgent nếu JiraAgent và GitLabAgent chưa xong
+            if function_name == "delegate_to_coding":
+                required = {
+                    "delegate_to_jira",
+                    "delegate_to_gitlab",
+                }
+
+                if not required.issubset(self.completed_agents):
+                    return json.dumps(
+                        {
+                            "agent": "coding",
+                            "status": "partial",
+                            "summary": "Dependencies are not ready.",
+                            "errors": [
+                                "JiraAgent and GitLabAgent must finish first."
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+            # Run the selected sub-agent. / Chuẩn bị task + context
+            agent_task = arguments["task"]
+
+            if agent_name == "coding":
+                jira_result = self.state.get_result("jira")
+                gitlab_result = self.state.get_result("gitlab")
+
+                context = {
+                    "jira_result": jira_result,
+                    "gitlab_result": gitlab_result,
+                }
+
+                agent_task = f"""
+Your task:
+{arguments["task"]}
+
+Context collected by other agents:
+
+{json.dumps(context, ensure_ascii=False, indent=2)}
+
+Use this context to guide your code investigation.
+
+Important:
+- Verify every claim against actual source code.
+- Jira and GitLab data are investigation context,
+  not proof of a source-code defect.
+- If a relevant file or MR diff is unavailable,
+  explicitly report that limitation.
+"""
+
+            raw_output = await agent.run(agent_task)
+
+            # Convert text into a normalized AgentResult.
+            agent_result = parse_agent_result(
+                agent_name=agent_name,
+                output=raw_output,
+            )
+
+            # Save result into shared state.
+            self.state.save_result(
+                agent_name,
+                agent_result.to_dict(),
+            )
 
             self.completed_agents.add(function_name)
 
-            return result
+            # Return structured data to Orchestrator LLM.
+            return json.dumps(
+                agent_result.to_dict(),
+                ensure_ascii=False,
+                indent=2,
+            )
 
         except Exception as error:
-            return (
-                f"AGENT_EXECUTION_ERROR "
-                f"[{function_name}]: {error}"
+            error_message = str(error)
+
+            self.state.save_error(
+                agent_name,
+                error_message,
             )
+
+            return json.dumps(
+                {
+                    "agent": agent_name,
+                    "status": "failed",
+                    "summary": "",
+                    "findings": [],
+                    "evidence": [],
+                    "errors": [error_message],
+                },
+                ensure_ascii=False,
+            )
+
 
     # ----------------------------------
     # Execute multiple Agent calls
@@ -210,6 +283,8 @@ Rules:
 
         self.completed_agents.clear()
 
+        self.state = SharedState(task=task)
+
         input_items = [
             {
                 "role": "user",
@@ -245,14 +320,18 @@ Rules:
             ]
 
             # No more Agent calls
+            # No more Agent calls
             if not function_calls:
-
+                print("\n========== SHARED STATE ==========")
                 print(
-                    "\n[Orchestrator] "
-                    "All tasks completed."
+                    json.dumps(
+                        self.state.to_dict(),
+                        ensure_ascii=False,
+                        indent=2,
+                    )
                 )
 
-                return response.output_text or ""
+                return response.output_text
 
             # Execute Agent calls
             outputs = await self.execute_calls(

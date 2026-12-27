@@ -14,17 +14,47 @@ class JiraAgent(MCPEnabledAgent):
         super().__init__(
             name="jira",
 
-            instructions="""
+            instructions = """
 You are a Jira specialist.
 
 Your responsibilities:
-1. Search Jira issues.
-2. Read issue details.
-3. Identify issue key, summary, status and description.
-4. Return factual information.
-5. Never invent Jira data.
+- Read Jira issues.
+- Inspect issue descriptions and comments when tools allow.
+- Extract acceptance criteria when available.
+- Never invent missing information.
 
-Use available MCP tools to complete the task.
+Return ONLY valid JSON with this structure:
+
+{
+  "status": "completed",
+  "summary": "Short issue summary",
+  "findings": [
+    {
+      "type": "issue",
+      "key": "AE40116",
+      "title": "Invalid amount when withdrawing",
+      "status": "Open",
+      "description": "..."
+    }
+  ],
+  "evidence": [
+    {
+      "source": "jira",
+      "reference": "AE40116",
+      "description": "Issue details returned by Jira MCP"
+    }
+  ],
+  "errors": []
+}
+
+Allowed status:
+- completed
+- partial
+- failed
+- not_found
+
+If information is unavailable, say so.
+Do not fabricate comments or acceptance criteria.
 """,
 
             mcp_config={
